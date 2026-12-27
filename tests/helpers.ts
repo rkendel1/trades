@@ -1,12 +1,13 @@
 /** Test helpers: a gateway principal, a Coinbase instrument as the venue describes it, and event builders. */
 import { readFileSync } from "node:fs";
+import type { TestApp } from "@feltdb/feltkit/testing";
 import { api } from "../feltkit/_generated/api.js";
 
 export const BTC = "coinbase:BTC-USD";
 export const ETH = "coinbase:ETH-USD";
 
-export const gatewayOf = (t: { as: (who: { id: string; type: string; roles: string[] }) => any }) => t.as({ id: "gw-test", type: "service", roles: ["gateway"] });
-export const agentOf = (t: { as: (who: { id: string; type: string; roles: string[] }) => any }) => t.as({ id: "analyst", type: "agent", roles: ["agent"] });
+export const gatewayOf = (t: TestApp) => t.as({ id: "gw-test", type: "service", roles: ["gateway"] });
+export const agentOf = (t: TestApp) => t.as({ id: "analyst", type: "agent", roles: ["agent"] });
 
 /** The instrument as recorded from Coinbase's GET /products/BTC-USD (tests/fixtures). */
 export function coinbaseInstrument(key = BTC) {
@@ -43,7 +44,7 @@ let seq = 1_000;
 export const trade = (key: string, t: number, price: number, size = 0.5) => ({ kind: "trade" as const, provider: "coinbase", instrumentKey: key, stream: "matches", sequence: ++seq, providerEventId: `t${seq}`, eventTime: t, receivedAt: t + 30, trade: { price, size, side: "buy" as const }, raw: JSON.stringify({ type: "match", price: String(price), size: String(size), time: new Date(t).toISOString(), sequence: seq }) });
 export const quote = (key: string, t: number, bid: number, ask: number, size = 2) => ({ kind: "quote" as const, provider: "coinbase", instrumentKey: key, stream: "ticker", sequence: ++seq, eventTime: t, receivedAt: t + 30, quote: { bid, ask, bidSize: size, askSize: size, last: (bid + ask) / 2 }, raw: JSON.stringify({ type: "ticker", best_bid: String(bid), best_ask: String(ask), time: new Date(t).toISOString(), sequence: seq }) });
 
-export async function setupMarket(t: any, keys = [BTC]) {
+export async function setupMarket(t: TestApp, keys = [BTC]) {
   const gw = gatewayOf(t);
   await gw.mutation(api.market.reportProvider, { name: "coinbase", displayName: "Coinbase Exchange", environment: "public", assetClasses: ["crypto"], capabilities: { live: true, quotes: true, trades: true, historical: true, submit: false }, health: "connected", detail: "test", streams: 1, reconnects: 0 });
   await gw.mutation(api.market.upsertInstruments, { instruments: keys.map((k) => coinbaseInstrument(k)) });

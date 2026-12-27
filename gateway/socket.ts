@@ -55,6 +55,7 @@ export class ResilientSocket {
       this.armSilence();
     };
     ws.onmessage = (e) => {
+      if (this.ws !== ws) return; // an abandoned connection: its late messages are not ours to process
       const now = Date.now();
       this.state.lastMessageAt = now;
       this.armSilence();
@@ -81,8 +82,18 @@ export class ResilientSocket {
     if (this.silenceTimer) clearTimeout(this.silenceTimer);
     this.silenceTimer = setTimeout(() => {
       log("warn", "stream.silent", { stream: this.o.name, silenceMs: this.o.silenceMs ?? 15_000 });
-      this.state.detail = "no messages: reconnecting";
-      this.ws?.close();
+      // A silent peer may be dead or half-open: it will never answer a closing handshake, so do not wait for one.
+      // Abandon this connection now (its late events are ignored) and reconnect.
+      const dead = this.ws;
+      this.ws = null;
+      this.state.connected = false;
+      if (this.disconnectedAt === null) this.disconnectedAt = Date.now();
+      try {
+        dead?.close();
+      } catch {
+        /* already closing */
+      }
+      if (!this.closed) this.scheduleRetry("no messages within the silence limit");
     }, this.o.silenceMs ?? 15_000);
   }
 

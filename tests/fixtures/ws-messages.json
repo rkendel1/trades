@@ -1,0 +1,15 @@
+{
+ "provenance": "Captured verbatim from wss://ws-feed.exchange.coinbase.com and wss://ws.kraken.com/v2 on 2026-12-27T05:52Z",
+ "coinbase": [
+  "{\"type\":\"ticker\",\"sequence\":142754854789,\"product_id\":\"BTC-USD\",\"price\":\"49204.35\",\"open_24h\":\"48965.88\",\"volume_24h\":\"4014.16065871\",\"low_24h\":\"48619.65\",\"high_24h\":\"49701.39\",\"volume_30d\":\"567951.01841245\",\"best_bid\":\"49204.35\",\"best_bid_size\":\"0.04350044\",\"best_ask\":\"49204.36\",\"best_ask_size\":\"0.82342415\",\"side\":\"sell\",\"time\":\"2026-12-27T05:52:30.628355Z\",\"trade_id\":1202956222,\"last_size\":\"0.00000003\"}",
+  "{\"type\":\"last_match\",\"trade_id\":1202956222,\"maker_order_id\":\"38846b12-06b9-4fc1-a31a-c734cc546a18\",\"taker_order_id\":\"41a0ad09-2317-4073-80a0-11dc766aa5c5\",\"side\":\"buy\",\"size\":\"0.00000003\",\"price\":\"49204.35\",\"product_id\":\"BTC-USD\",\"sequence\":142754854789,\"time\":\"2026-12-27T05:52:30.628355Z\"}",
+  "{\"type\":\"match\",\"trade_id\":1202956223,\"maker_order_id\":\"38846b12-06b9-4fc1-a31a-c734cc546a18\",\"taker_order_id\":\"74c99516-c249-4654-83c1-f499b9e947e8\",\"side\":\"buy\",\"size\":\"0.00000004\",\"price\":\"49204.35\",\"product_id\":\"BTC-USD\",\"sequence\":142754855187,\"time\":\"2026-12-27T05:52:31.690074Z\"}",
+  "{\"type\":\"heartbeat\",\"last_trade_id\":1202956225,\"product_id\":\"BTC-USD\",\"sequence\":142754855378,\"time\":\"2026-12-27T05:52:32.000000Z\"}"
+ ],
+ "kraken": [
+  "{\"channel\":\"ticker\",\"type\":\"snapshot\",\"data\":[{\"symbol\":\"BTC/USD\",\"bid\":49201.8,\"bid_qty\":0.15444010,\"ask\":49201.9,\"ask_qty\":0.08769195,\"last\":49201.9,\"volume\":2699.60139920,\"vwap\":49209.4,\"low\":48627.7,\"high\":49687.3,\"change\":241.0,\"change_pct\":0.49,\"trades\":111900,\"timestamp\":\"2026-12-27T05:52:30.347141Z\"}]}",
+  "{\"channel\":\"trade\",\"type\":\"update\",\"data\":[{\"symbol\":\"BTC/USD\",\"side\":\"buy\",\"price\":49201.9,\"qty\":0.00257937,\"ord_type\":\"limit\",\"trade_id\":123655366,\"timestamp\":\"2026-12-27T05:52:35.928395Z\"}]}",
+  "{\"channel\":\"heartbeat\"}",
+  "{\"channel\":\"status\",\"type\":\"update\",\"data\":[{\"version\":\"2.0.10\",\"system\":\"online\",\"api_version\":\"v2\",\"connection_id\":7900433154163603992,\"upcoming_maintenance\":[],\"emergency\":[]}]}"
+ ]
+}
