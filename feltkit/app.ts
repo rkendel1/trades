@@ -29,7 +29,7 @@ export const app = feltkit({
     // switch, flattening. Not: risk limits, resuming after a halt, or live trading.
     trader: [READ, "strategies.write", "backtests.run", "proposals.submit", "orders.cancel", "controls.halt", "positions.flatten", "accounts.write", "recommendations.review", "recommendations.write", "feltkit.agent.read", "feltkit.agent.write"],
     // Owns risk: sets limits, resumes trading, resets breakers, and alone may authorize a live account.
-    owner: ["risk.write", "controls.resume", "trading.live.authorize", "trading.live.revoke"],
+    owner: ["risk.write", "controls.resume", "trading.live.authorize", "trading.live.revoke", "retention.manage"],
     // An agent analyses and proposes. It may run backtests and submit proposals for simulation and paper accounts
     // (the risk engine judges every one); it cannot change limits, resume trading, or touch live authorization.
     agent: [READ, "backtests.run", "proposals.submit", "recommendations.write", "feltkit.agent.read", "feltkit.agent.write"],
@@ -39,6 +39,9 @@ export const app = feltkit({
     admin: ["configuration.*", "credential.*", "intelligence.*", "apikeys.*", "jobs.*", "schedules.*", "feltkit.operations.*"],
   },
   auth: { accounts: { roles: ["viewer"] } },
+  // FeltDB's operation journal (one entry per committed write) is bounded: quotes and open bars are overwritten
+  // every gateway batch, and an unbounded journal would grow with every one of them (docs/RETENTION.md).
+  history: { retainOperations: 100_000 },
   dev: {
     users: [
       { id: "ada", name: "Ada Lovelace", roles: ["trader", "owner", "admin"] },
@@ -125,33 +128,33 @@ export const streams = app.collection(
 );
 
 /**
- * One persisted observation: what the venue said (raw), when it said it, when the gateway received it, when this
- * application stored it, and its quality. Quotes are stored as the latest per instrument per gateway batch; trades
- * as one record per instrument per batch holding every trade of the batch.
+ * Evidence snapshots. Market data streams through the application and is not stored tick by tick: an observation
+ * is written only when something acts on it (a decision, a risk verdict, a fill) or an agent captures it to cite.
+ * Each keeps what the venue said (raw), when, when the gateway received it, and why it was captured.
  */
 export const observations = app.collection(
   "observations",
   {
-    kind: s.enum(["quote", "trade", "bar", "book", "status"]),
+    kind: s.enum(["quote", "trade", "status"]),
     provider: s.string(),
     instrumentKey: s.string(),
     stream: s.string(),
     sequence: s.optional(s.number()),
-    providerEventId: s.optional(s.string()),
     eventTime: s.number(),
     receivedAt: s.number(),
-    ingestedAt: s.number(),
+    capturedAt: s.number(),
     data: json,
-    raw: s.string({ maxLength: 16_000 }),
+    raw: s.string({ maxLength: 8_000 }),
     latencyMs: s.number(),
-    gapBefore: s.boolean(),
-    derived: s.boolean(),
-    batch: s.string(),
+    reason: s.enum(["decision", "risk", "fill", "capture"]),
   },
-  { indexes: [{ fields: ["instrumentKey", "eventTime"], directions: ["asc", "desc"] }, { fields: ["batch"] }] },
+  { indexes: [{ fields: ["instrumentKey", "eventTime"], directions: ["asc", "desc"] }] },
 );
 
-/** The latest quote per instrument: what decisions and fills read. Its age is always checked against now. */
+/**
+ * Live state: the latest quote per instrument, overwritten on every batch (one record per instrument, not a
+ * history). What decisions and fills read; its age is always checked against now.
+ */
 export const quotes = app.collection(
   "quotes",
   {
@@ -162,15 +165,21 @@ export const quotes = app.collection(
     bidSize: s.optional(s.number()),
     askSize: s.optional(s.number()),
     last: s.optional(s.number()),
+    stream: s.string(),
+    sequence: s.optional(s.number()),
     eventTime: s.number(),
     receivedAt: s.number(),
     ingestedAt: s.number(),
-    observationId: s.string(),
+    /** The venue's message for this quote, kept until the next one replaces it (or a snapshot captures it). */
+    raw: s.string({ maxLength: 8_000 }),
   },
   { unique: [["instrumentKey"]] },
 );
 
-/** Bars per instrument and interval: built from trades (live) or imported from a provider (history). */
+/**
+ * Bars per instrument and interval: built from the trade stream (the trades themselves are not stored) or imported
+ * history. Live bars are rolling data, purged after the retention window; imported datasets are kept.
+ */
 export const bars = app.collection(
   "bars",
   {
@@ -185,11 +194,10 @@ export const bars = app.collection(
     trades: s.integer(),
     closed: s.boolean(),
     source: s.enum(["trades", "provider"]),
-    /** Observations the bar was built from (the trade batches), bounded. */
-    observationIds: s.array(s.string(), { maxItems: 200 }),
+    provider: s.optional(s.string()),
     dataset: s.optional(s.string()),
   },
-  { unique: [["instrumentKey", "interval", "start"]], indexes: [{ fields: ["instrumentKey", "interval", "start"], directions: ["asc", "asc", "desc"] }, { fields: ["closed"] }] },
+  { unique: [["instrumentKey", "interval", "start"]], indexes: [{ fields: ["instrumentKey", "interval", "start"], directions: ["asc", "asc", "desc"] }, { fields: ["closed"] }, { fields: ["source", "start"] }] },
 );
 
 /** A historical import: where its bars came from. */
@@ -257,7 +265,12 @@ export const assignments = app.collection(
     status: s.enum(["active", "paused", "stopped"]),
     state: json,
     lastBarStart: s.number(),
+    /** Decisions that proposed something (each kept as a record). */
     decisions: s.integer(),
+    /** Evaluations that held: counted, not stored one by one. */
+    holds: s.integer(),
+    /** The most recent evaluation, whatever it was (live state, overwritten every bar). */
+    lastEvaluation: s.optional(s.object({ at: s.number(), barStart: s.number(), signal: s.string(), reason: s.string(), indicators: s.record(s.number()) })),
     createdBy: actor,
     createdAt: s.number(),
     updatedAt: s.number(),
@@ -265,7 +278,12 @@ export const assignments = app.collection(
   { indexes: [{ fields: ["status"] }, { fields: ["accountId"] }, { fields: ["strategyId"] }] },
 );
 
-/** What a strategy decided on a closed bar, with the numbers it decided on and the bars it saw. */
+/**
+ * A decision that acted (proposed at least one order), with everything it acted on embedded: the indicator
+ * values, the closed bars it saw (compact [start, open, high, low, close, volume] rows, so the decision stays
+ * explainable after live bars are purged) and the evidence snapshot of the quote at that moment.
+ * Evaluations that hold are not stored one by one (see assignments.holds / lastEvaluation).
+ */
 export const decisions = app.collection(
   "decisions",
   {
@@ -278,9 +296,8 @@ export const decisions = app.collection(
     reason: s.string({ maxLength: 1000 }),
     indicators: s.record(s.number()),
     intents: s.array(json, { maxItems: 20 }),
-    /** The closed bars (ids) and the observations behind the newest one: the decision's evidence. */
-    barIds: s.array(s.string(), { maxItems: 40 }),
-    observationIds: s.array(s.string(), { maxItems: 200 }),
+    inputs: s.record(s.array(s.array(s.number()), { maxItems: 250 })),
+    observationIds: s.array(s.string(), { maxItems: 20 }),
     proposalIds: s.array(s.string(), { maxItems: 20 }),
   },
   { indexes: [{ fields: ["assignmentId", "at"], directions: ["asc", "desc"] }, { fields: ["at"] }] },
@@ -338,7 +355,18 @@ export const policies = app.collection(
 /** The global controls: one record. Halting stops new orders; it does not cancel or close anything by itself. */
 export const controls = app.collection(
   "controls",
-  { key: s.literal("global"), tradingHalted: s.boolean(), haltReason: s.optional(s.string()), haltedBy: s.optional(actor), haltedAt: s.optional(s.number()), updatedAt: s.number() },
+  {
+    key: s.literal("global"),
+    tradingHalted: s.boolean(),
+    haltReason: s.optional(s.string()),
+    haltedBy: s.optional(actor),
+    haltedAt: s.optional(s.number()),
+    /** Retention windows for rolling data (feltkit/retention.ts); absent = the defaults there. */
+    retention: s.optional(s.object({ liveBarDays: s.number(), valuationMinuteDays: s.number(), valuationHourlyDays: s.number() })),
+    /** Equity points older than this have been downsampled already (the purge resumes here, never rescans). */
+    valuationsDownsampledThrough: s.optional(s.number()),
+    updatedAt: s.number(),
+  },
   { unique: [["key"]] },
 );
 
@@ -441,11 +469,11 @@ export const positions = app.collection(
   { unique: [["accountId", "instrumentKey"]], indexes: [{ fields: ["accountId"] }] },
 );
 
-/** Equity over time per account (one point per closed minute while it trades). */
+/** Equity over time per account: one point per closed minute while it trades; downsampled to hourly by retention. */
 export const valuations = app.collection(
   "valuations",
   { accountId: s.string(), t: s.number(), equity: s.number(), cash: s.number(), exposure: s.number(), unrealizedPnl: s.number(), realizedPnl: s.number() },
-  { unique: [["accountId", "t"]], indexes: [{ fields: ["accountId", "t"], directions: ["asc", "desc"] }] },
+  { unique: [["accountId", "t"]], indexes: [{ fields: ["accountId", "t"], directions: ["asc", "desc"] }, { fields: ["t"] }] },
 );
 
 // ---- Research, intelligence, usage --------------------------------------------------------------------------

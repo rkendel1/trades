@@ -121,7 +121,7 @@ export const assign = app.mutation({
     const running = (await ctx.db.find(assignments, { revisionId, accountId })).find((x) => x.status !== "stopped");
     if (running) fail("FAILED_PRECONDITION", "This revision already runs on this account.");
     const now = Date.now();
-    const id = await ctx.db.insert(assignments, { strategyId: rev.strategyId, revisionId, accountId, instruments: rev.instruments, interval: rev.interval, status: "active", state: {}, lastBarStart: 0, decisions: 0, createdBy: actorOf(ctx), createdAt: now, updatedAt: now });
+    const id = await ctx.db.insert(assignments, { strategyId: rev.strategyId, revisionId, accountId, instruments: rev.instruments, interval: rev.interval, status: "active", state: {}, lastBarStart: 0, decisions: 0, holds: 0, createdBy: actorOf(ctx), createdAt: now, updatedAt: now });
     await record(ctx, "strategy", rev.strategyId, "assignment.started", { assignment: id, revision: revisionId, account: accountId, mode: account.mode, strategy: `${def.kind}@${def.version}`, causation: revisionId });
     return id;
   },

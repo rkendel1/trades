@@ -49,11 +49,12 @@ test("a live momentum decision becomes a risk-approved paper order, fills agains
     const story = await ada.query(api.orders.explain, { proposalId: filled.proposalId });
     assert.equal(story.decision?.assignmentId, assignmentId);
     assert.ok(story.decision!.indicators.roc > 0.0005);
-    assert.ok(story.bars.length >= 3, "the decision cites the bars it saw");
-    assert.ok(story.observations.some((o) => o.kind === "trade"), "and the trade observations behind them, with raw payloads");
+    assert.ok(story.inputs[BTC].length >= 4, "the decision embeds the closed bars it acted on");
+    assert.ok(story.observations.some((o) => o.reason === "decision" && o.kind === "quote" && o.raw.includes("ticker")), "and the quote it acted on, with the venue's raw message");
     assert.ok(story.proposal.approved && story.proposal.checks.length >= 15);
     assert.equal(story.fills.length, 1);
     assert.equal(story.fills[0].observation?.eventTime, fillQuoteAt, "the fill cites the quote it filled against");
+    assert.equal(story.fills[0].observation?.reason, "fill");
     assert.deepEqual(
       story.events.map((e) => e.type),
       ["proposal.created", "risk.approved", "order.authorized", "order.filled", "position.changed"],

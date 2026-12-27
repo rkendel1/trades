@@ -41,6 +41,7 @@ const Work = s.object({
   type: s.string(),
   qty: s.number(),
   filledQty: s.number(),
+  avgFillPrice: s.number(),
   limitPrice: s.optional(s.number()),
   stopPrice: s.optional(s.number()),
   clientOrderId: s.string(),
@@ -64,7 +65,7 @@ export const pending = app.query({
     const symbols = new Map<string, string>();
     const work = async (o: (typeof rows)[number]) => {
       if (!symbols.has(o.instrumentKey)) symbols.set(o.instrumentKey, (await ctx.db.find(instruments, { key: o.instrumentKey }, { limit: 1 }))[0]?.symbol ?? o.instrumentKey);
-      return { id: o.id, accountId: o.accountId, mode: o.mode, execution: o.execution, symbol: symbols.get(o.instrumentKey)!, instrumentKey: o.instrumentKey, side: o.side, type: o.type, qty: o.qty, filledQty: o.filledQty, ...(o.limitPrice !== undefined ? { limitPrice: o.limitPrice } : {}), ...(o.stopPrice !== undefined ? { stopPrice: o.stopPrice } : {}), clientOrderId: o.clientOrderId, ...(o.venueOrderId ? { venueOrderId: o.venueOrderId } : {}), status: o.status, ...(o.expiresAt ? { expiresAt: o.expiresAt } : {}) };
+      return { id: o.id, accountId: o.accountId, mode: o.mode, execution: o.execution, symbol: symbols.get(o.instrumentKey)!, instrumentKey: o.instrumentKey, side: o.side, type: o.type, qty: o.qty, filledQty: o.filledQty, avgFillPrice: o.avgFillPrice, ...(o.limitPrice !== undefined ? { limitPrice: o.limitPrice } : {}), ...(o.stopPrice !== undefined ? { stopPrice: o.stopPrice } : {}), clientOrderId: o.clientOrderId, ...(o.venueOrderId ? { venueOrderId: o.venueOrderId } : {}), status: o.status, ...(o.expiresAt ? { expiresAt: o.expiresAt } : {}) };
     };
     const toSubmit = halted ? [] : await Promise.all(rows.filter((o) => o.status === "authorized" && tradeable.has(o.accountId)).map(work));
     return {

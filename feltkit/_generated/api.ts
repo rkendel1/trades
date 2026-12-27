@@ -8,7 +8,8 @@ import type * as market_module from "../market.js";
 import type * as orders_module from "../orders.js";
 import type * as portfolio_module from "../portfolio.js";
 import type * as research_module from "../research.js";
+import type * as retention_module from "../retention.js";
 import type * as strategies_module from "../strategies.js";
 
 /** Typed references to every query and mutation. Type-only imports: no backend code reaches the browser. */
-export const api = createApi<{ "app": typeof app_module; "backtests": typeof backtests_module; "execution": typeof execution_module; "market": typeof market_module; "orders": typeof orders_module; "portfolio": typeof portfolio_module; "research": typeof research_module; "strategies": typeof strategies_module }>();
+export const api = createApi<{ "app": typeof app_module; "backtests": typeof backtests_module; "execution": typeof execution_module; "market": typeof market_module; "orders": typeof orders_module; "portfolio": typeof portfolio_module; "research": typeof research_module; "retention": typeof retention_module; "strategies": typeof strategies_module }>();

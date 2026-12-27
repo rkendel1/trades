@@ -14,13 +14,38 @@ import { DEFAULT_ASSUMPTIONS, trySimFill, type Touch } from "../shared/simvenue.
 import { STRATEGIES } from "../shared/strategies.js";
 import type { Bar, Fill, Intent } from "../shared/types.js";
 import { mid } from "../shared/types.js";
-import { accounts, assignments, bars, decisions, fills, OPEN_STATUS, orders, positions, proposals, quotes, revisions, valuations } from "./app.js";
+import { accounts, assignments, bars, decisions, fills, observations, OPEN_STATUS, orders, positions, proposals, quotes, revisions, valuations } from "./app.js";
 import { bump, ensureControls, getInstrument, limitsFor, readControls, record, toInstrument, utcDay } from "./_util.js";
 
 const EPS = 1e-12;
 const HISTORY = 50;
 
 const pushHistory = <T>(list: T[], entry: T) => [...list, entry].slice(-HISTORY);
+
+/**
+ * Write an evidence snapshot of the current quote of an instrument, because something is acting on it. The same
+ * quote (instrument and venue time) is captured once and shared by everything that cites it.
+ */
+export async function captureQuote(ctx: MutationCtx, instrumentKey: string, reason: "decision" | "risk" | "fill" | "capture", now: number): Promise<string | undefined> {
+  const [q] = await ctx.db.find(quotes, { instrumentKey }, { limit: 1 });
+  if (!q) return undefined;
+  const [same] = await ctx.db.find(observations, { instrumentKey, eventTime: q.eventTime, kind: "quote" }, { limit: 1 });
+  if (same) return same.id;
+  return ctx.db.insert(observations, {
+    kind: "quote",
+    provider: q.provider,
+    instrumentKey,
+    stream: q.stream,
+    ...(q.sequence !== undefined ? { sequence: q.sequence } : {}),
+    eventTime: q.eventTime,
+    receivedAt: q.receivedAt,
+    capturedAt: now,
+    data: { bid: q.bid, ask: q.ask, ...(q.bidSize !== undefined ? { bidSize: q.bidSize } : {}), ...(q.askSize !== undefined ? { askSize: q.askSize } : {}), ...(q.last !== undefined ? { last: q.last } : {}) },
+    raw: q.raw,
+    latencyMs: q.receivedAt - q.eventTime,
+    reason,
+  });
+}
 
 // ---- Proposals and risk -------------------------------------------------------------------------------------
 
@@ -69,10 +94,10 @@ export async function judge(ctx: QueryCtx | MutationCtx, input: Omit<ProposeInpu
   let checks: RiskCheck[] = extra;
   let qty = intent.qty;
   let breach: string[] = [];
-  let quoteObservationId: string | undefined;
+  let hasQuote = false;
   if (ins) {
     const [q] = await ctx.db.find(quotes, { instrumentKey: ins.key }, { limit: 1 });
-    quoteObservationId = q?.observationId;
+    hasQuote = !!q;
     const held = await ctx.db.find(positions, { accountId: account.id });
     const open = (await ctx.db.query(orders, { where: [{ field: "accountId", eq: account.id }, { field: "status", in: [...OPEN_STATUS] }], limit: 1000 })).records;
     const limits = await limitsFor(ctx, account.id);
@@ -98,13 +123,15 @@ export async function judge(ctx: QueryCtx | MutationCtx, input: Omit<ProposeInpu
     qty = risk.qty;
     breach = risk.breach;
   }
-  return { account, ins, checks, qty, breach, quoteObservationId, approved: checks.every((c) => c.passed), reasons: checks.filter((c) => !c.passed).map((c) => c.detail) };
+  return { account, ins, checks, qty, breach, hasQuote, approved: checks.every((c) => c.passed), reasons: checks.filter((c) => !c.passed).map((c) => c.detail) };
 }
 
 export async function propose(ctx: MutationCtx, input: ProposeInput): Promise<ProposeResult> {
   const { intent, now } = input;
   await ensureControls(ctx);
-  const { account, ins, checks, qty, breach, quoteObservationId } = await judge(ctx, input);
+  const { account, ins, checks, qty, breach, hasQuote } = await judge(ctx, input);
+  // The quote the verdict rested on becomes evidence (shared with the decision's snapshot when it is the same quote).
+  const quoteObservationId = ins && hasQuote ? await captureQuote(ctx, ins.key, "risk", now) : undefined;
   const approved = checks.every((c) => c.passed);
   const reasons = checks.filter((c) => !c.passed).map((c) => c.detail);
   const proposalId = await ctx.db.insert(proposals, {
@@ -226,12 +253,17 @@ export async function setOrderStatus(ctx: MutationCtx, order: OrderDoc, status: 
   await record(ctx, "chain", order.proposalId, `order.${status}`, { account: order.accountId, instrument: order.instrumentKey, venue: order.venue, correlation: order.proposalId, order: order.id, causation: order.id, source, detail });
 }
 
-/** The simulated venue: try every resting internal order on this instrument against a new observation. */
-export async function simulate(ctx: MutationCtx, instrumentKey: string, touch: Touch, observationId: string, now: number) {
+/**
+ * The simulated venue: try every resting internal order on this instrument against the quote just ingested
+ * (already the instrument's latest quote). A fill captures that quote as evidence; a quote that fills nothing is
+ * not stored.
+ */
+export async function simulate(ctx: MutationCtx, instrumentKey: string, touch: Touch, now: number) {
   const resting = (await ctx.db.query(orders, { where: [{ field: "instrumentKey", eq: instrumentKey }, { field: "status", in: ["open", "partially_filled", "cancel_requested"] }], limit: 1000 })).records.filter((o) => o.execution === "internal");
   if (!resting.length) return 0;
   const ins = await getInstrument(ctx, instrumentKey);
   let filled = 0;
+  let evidence: string | undefined;
   for (const o of resting) {
     if (o.status === "cancel_requested") {
       await setOrderStatus(ctx, o, "cancelled", "simulated venue", "cancelled at the venue before the next fill", now);
@@ -242,7 +274,9 @@ export async function simulate(ctx: MutationCtx, instrumentKey: string, touch: T
       continue;
     }
     const r = trySimFill({ instrumentId: o.instrumentKey, side: o.side, type: o.type, qty: o.qty, filledQty: o.filledQty, limitPrice: o.limitPrice, stopPrice: o.stopPrice, acceptedAt: o.acceptedAt }, touch, DEFAULT_ASSUMPTIONS, ins?.sizeIncrement ?? 1e-8);
-    if (r.fill && (await applyFill(ctx, o, r.fill, { source: "simulated", fillKey: `sim:${observationId}:${o.id}`, observationId, now }))) filled++;
+    if (!r.fill) continue;
+    evidence ??= await captureQuote(ctx, instrumentKey, "fill", now);
+    if (await applyFill(ctx, o, r.fill, { source: "simulated", fillKey: `sim:${instrumentKey}:${touch.time}:${o.id}`, observationId: evidence, now })) filled++;
   }
   return filled;
 }
@@ -332,7 +366,7 @@ export async function closedBars(ctx: MutationCtx, instrumentKey: string, interv
 }
 
 /** Run every active assignment whose primary instrument just closed this bar. Returns the decisions made. */
-export async function evaluateBar(ctx: MutationCtx, bar: { id: string; instrumentKey: string; interval: number; start: number; observationIds: string[] }, now: number) {
+export async function evaluateBar(ctx: MutationCtx, bar: { id: string; instrumentKey: string; interval: number; start: number }, now: number) {
   const active = await ctx.db.find(assignments, { status: "active" });
   const due = active.filter((a) => a.instruments[0] === bar.instrumentKey && a.interval === bar.interval && a.lastBarStart < bar.start);
   const made: string[] = [];
@@ -346,12 +380,7 @@ export async function evaluateBar(ctx: MutationCtx, bar: { id: string; instrumen
     }
     const window = def.warmup(rev.params) + 5;
     const series: Record<string, Bar[]> = {};
-    const barIds: string[] = [];
-    for (const key of a.instruments) {
-      const list = await closedBars(ctx, key, a.interval, window, bar.start);
-      series[key] = list.map(toBar);
-      if (key === bar.instrumentKey) barIds.push(...list.slice(-40).map((b) => b.id));
-    }
+    for (const key of a.instruments) series[key] = (await closedBars(ctx, key, a.interval, window, bar.start)).map(toBar);
     // The working position: filled quantity plus what resting orders would add. A strategy that sees only fills
     // would enter twice when two bars close before its entry fills.
     const held = await ctx.db.find(positions, { accountId: account.id });
@@ -359,6 +388,16 @@ export async function evaluateBar(ctx: MutationCtx, bar: { id: string; instrumen
     const posMap = Object.fromEntries(a.instruments.map((k) => [k, (held.find((p) => p.instrumentKey === k)?.qty ?? 0) + resting.filter((o) => o.instrumentKey === k).reduce((s, o) => s + (o.side === "buy" ? 1 : -1) * (o.qty - o.filledQty), 0)]));
     const decidedAt = bar.start + bar.interval;
     const out = step(def, { now: decidedAt, instruments: a.instruments, bars: series, positions: posMap, equity: account.equity, params: rev.params, state: a.state });
+    const indicators = Object.fromEntries(Object.entries(out.indicators).filter(([, v]) => Number.isFinite(v)));
+    if (!out.intents.length) {
+      // A hold is not an action: it updates the assignment's live state and counters, not the evidence.
+      await ctx.db.patch(assignments, a.id, { lastBarStart: bar.start, holds: a.holds + 1, lastEvaluation: { at: now, barStart: bar.start, signal: out.signal, reason: out.reason.slice(0, 500), indicators }, updatedAt: now, ...(out.state ? { state: out.state } : {}) });
+      await bump(ctx, "evaluations.hold", 1, now);
+      continue;
+    }
+    // An acting decision embeds what it acted on: the bars it saw (compact) and the quote at that moment.
+    const inputs = Object.fromEntries(Object.entries(series).map(([k, list]) => [k, list.slice(-250).map((b) => [b.start, b.open, b.high, b.low, b.close, b.volume])]));
+    const quoteId = await captureQuote(ctx, bar.instrumentKey, "decision", now);
     const decisionId = await ctx.db.insert(decisions, {
       assignmentId: a.id,
       revisionId: rev.id,
@@ -367,10 +406,10 @@ export async function evaluateBar(ctx: MutationCtx, bar: { id: string; instrumen
       at: now,
       signal: out.signal,
       reason: out.reason.slice(0, 1000),
-      indicators: Object.fromEntries(Object.entries(out.indicators).filter(([, v]) => Number.isFinite(v))),
+      indicators,
       intents: out.intents.map((i) => ({ ...i })),
-      barIds: barIds.slice(-40),
-      observationIds: bar.observationIds.slice(-200),
+      inputs,
+      observationIds: quoteId ? [quoteId] : [],
       proposalIds: [],
     });
     await bump(ctx, "decisions", 1, now);
@@ -379,9 +418,9 @@ export async function evaluateBar(ctx: MutationCtx, bar: { id: string; instrumen
       const r = await propose(ctx, { accountId: account.id, intent, origin: "strategy", submittedBy: { id: `assignment:${a.id}`, type: "strategy" }, intentKey: makeIntentKey(a.id, def, bar.start, intent), now, assignmentId: a.id, decisionId });
       proposalIds.push(r.proposalId);
     }
-    if (proposalIds.length) await ctx.db.patch(decisions, decisionId, { proposalIds });
-    await ctx.db.patch(assignments, a.id, { lastBarStart: bar.start, decisions: a.decisions + 1, updatedAt: now, ...(out.state ? { state: out.state } : {}) });
-    if (out.signal !== "hold") await record(ctx, "strategy", a.strategyId, "decision", { assignment: a.id, account: account.id, instrument: bar.instrumentKey, strategy: `${def.kind}@${def.version}`, signal: out.signal, reason: out.reason, decision: decisionId, proposals: proposalIds, causation: bar.id });
+    await ctx.db.patch(decisions, decisionId, { proposalIds });
+    await ctx.db.patch(assignments, a.id, { lastBarStart: bar.start, decisions: a.decisions + 1, lastEvaluation: { at: now, barStart: bar.start, signal: out.signal, reason: out.reason.slice(0, 500), indicators }, updatedAt: now, ...(out.state ? { state: out.state } : {}) });
+    await record(ctx, "strategy", a.strategyId, "decision", { assignment: a.id, account: account.id, instrument: bar.instrumentKey, strategy: `${def.kind}@${def.version}`, signal: out.signal, reason: out.reason, decision: decisionId, proposals: proposalIds, causation: quoteId ?? bar.id });
     made.push(decisionId);
   }
   return made;

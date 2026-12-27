@@ -1,17 +1,20 @@
 /**
  * Market intelligence: what the venues said, when, and how good it is. Written only by the gateway role.
  *
- * `market.ingest` is the one entry point for live data. In one transaction it: deduplicates per stream, tracks
- * sequences, gaps and out-of-order events, persists observations with their raw payloads, updates the latest
- * quotes, builds bars from trades, lets the simulated venue fill resting orders against the new quotes, closes bars,
- * runs the strategies whose bar closed, and revalues accounts. A batch commits whole or not at all.
+ * `market.ingest` is the one entry point for live data. Ticks stream through it; they are not stored. In one
+ * transaction it: deduplicates per stream, tracks sequences, gaps and out-of-order events, overwrites each
+ * instrument's latest quote (live state), folds trades into the open bar, lets the simulated venue fill resting
+ * orders against the new quotes, closes bars, runs the strategies whose bar closed, revalues accounts, and purges
+ * a bounded amount of expired rolling data. A batch commits whole or not at all. What is stored long-term is what
+ * acted on the data: see feltkit/retention.ts.
  */
 import { fail, s } from "@feltdb/feltkit";
 import type { MutationCtx } from "@feltdb/feltkit";
 import { alignTo } from "../shared/types.js";
 import { ASSET_CLASSES, SESSIONS } from "../shared/types.js";
 import { accounts, app, bars, datasets, instruments, observations, positions, providers, quotes, streams } from "./app.js";
-import { evaluateBar, revalue, simulate } from "./_pipeline.js";
+import { captureQuote, evaluateBar, revalue, simulate } from "./_pipeline.js";
+import { purgeExpired } from "./retention.js";
 import { actorOf, bump, record } from "./_util.js";
 
 const BAR_MS = 60_000;
@@ -49,24 +52,23 @@ async function loadStream(ctx: MutationCtx, provider: string, stream: string, in
 
 const IngestResult = s.object({
   received: s.integer(),
-  stored: s.integer(),
   duplicates: s.integer(),
   gaps: s.integer(),
   outOfOrder: s.integer(),
   barsClosed: s.integer(),
   decisions: s.integer(),
   fills: s.integer(),
+  purged: s.integer(),
 });
 
 export const ingest = app.mutation({
   access: "market.ingest",
   args: { gateway: s.string({ maxLength: 120 }), events: s.array(Event, { maxItems: 1000 }) },
   returns: IngestResult,
-  capability: { name: "market.ingest", description: "Gateway only: persist a batch of normalized market observations and run the trading pipeline on it." },
+  capability: { name: "market.ingest", description: "Gateway only: stream a batch of normalized market events through the trading pipeline (ticks are not stored; quotes and bars are updated, strategies run on closed bars)." },
   handler: async (ctx, { gateway, events }) => {
     const now = Date.now();
-    const batch = `${gateway}:${ctx.requestId}`;
-    const result = { received: events.length, stored: 0, duplicates: 0, gaps: 0, outOfOrder: 0, barsClosed: 0, decisions: 0, fills: 0 };
+    const result = { received: events.length, duplicates: 0, gaps: 0, outOfOrder: 0, barsClosed: 0, decisions: 0, fills: 0, purged: 0 };
     const streamCache = new Map<string, { doc: StreamDoc | null; next: Omit<StreamDoc, "id" | "__version"> }>();
     const accepted: Array<(typeof events)[number] & { gapBefore: boolean }> = [];
 
@@ -112,7 +114,7 @@ export const ingest = app.mutation({
       if (doc) await ctx.db.patch(streams, doc.id, clean);
       else await ctx.db.insert(streams, clean);
     }
-    if (result.gaps) await record(ctx, "market", gateway, "data.gap", { gaps: result.gaps, batch, causation: null });
+    if (result.gaps) await record(ctx, "market", gateway, "data.gap", { gaps: result.gaps, request: ctx.requestId, causation: null });
 
     // 2. Group per instrument: the latest quote, every trade, every status.
     const latestQuote = new Map<string, (typeof accepted)[number]>();
@@ -127,35 +129,18 @@ export const ingest = app.mutation({
         const [ins] = await ctx.db.find(instruments, { key: e.instrumentKey }, { limit: 1 });
         if (ins && ins.status !== e.status.state) {
           await ctx.db.patch(instruments, ins.id, { status: e.status.state, updatedAt: now });
-          await record(ctx, "market", e.instrumentKey, "instrument.status", { instrument: e.instrumentKey, from: ins.status, to: e.status.state, detail: e.status.detail ?? "", causation: null });
+          // A status change is an event in its own right: the trail keeps it with the venue's message.
+          await record(ctx, "market", e.instrumentKey, "instrument.status", { instrument: e.instrumentKey, from: ins.status, to: e.status.state, detail: e.status.detail ?? "", raw: e.raw.slice(0, 2000), eventTime: e.eventTime, causation: null });
         }
-        await ctx.db.insert(observations, { kind: "status", provider: e.provider, instrumentKey: e.instrumentKey, stream: e.stream, eventTime: e.eventTime, receivedAt: e.receivedAt, ingestedAt: now, data: { ...e.status }, raw: e.raw, latencyMs: e.receivedAt - e.eventTime, gapBefore: e.gapBefore, derived: false, batch });
-        result.stored++;
       }
     }
 
-    // 3. Trades → one observation per instrument per batch → bars.
-    const closedBars: Array<{ id: string; instrumentKey: string; interval: number; start: number; observationIds: string[] }> = [];
+    // 3. Trades fold into the open bar of their minute; the trades themselves are not stored.
+    const closedBars: Array<{ id: string; instrumentKey: string; interval: number; start: number }> = [];
     for (const [key, list] of tradesBy) {
       list.sort((a, b) => a.eventTime - b.eventTime);
-      const obsId = await ctx.db.insert(observations, {
-        kind: "trade",
-        provider: list[0].provider,
-        instrumentKey: key,
-        stream: list[0].stream,
-        ...(list[list.length - 1].sequence !== undefined ? { sequence: list[list.length - 1].sequence } : {}),
-        eventTime: list[list.length - 1].eventTime,
-        receivedAt: list[list.length - 1].receivedAt,
-        ingestedAt: now,
-        data: { trades: list.slice(-500).map((t) => ({ ...t.trade, t: t.eventTime, id: t.providerEventId ?? null, seq: t.sequence ?? null })), count: list.length },
-        raw: list.map((t) => t.raw).join("\n").slice(0, 16_000),
-        latencyMs: list[list.length - 1].receivedAt - list[list.length - 1].eventTime,
-        gapBefore: list.some((t) => t.gapBefore),
-        derived: false,
-        batch,
-      });
-      result.stored++;
       let [open] = await ctx.db.find(bars, { instrumentKey: key, interval: BAR_MS, closed: false }, { limit: 1 });
+      let dirty = false;
       for (const t of list) {
         const start = alignTo(t.eventTime, BAR_MS);
         if (open && start < open.start) {
@@ -163,9 +148,11 @@ export const ingest = app.mutation({
           continue; // a late trade for a bar already closed: closed bars are immutable (backtests rely on it)
         }
         if (open && start > open.start) {
+          if (dirty) await ctx.db.patch(bars, open.id, { high: open.high, low: open.low, close: open.close, volume: open.volume, trades: open.trades });
           await ctx.db.patch(bars, open.id, { closed: true });
-          closedBars.push({ id: open.id, instrumentKey: key, interval: BAR_MS, start: open.start, observationIds: open.observationIds });
+          closedBars.push({ id: open.id, instrumentKey: key, interval: BAR_MS, start: open.start });
           open = null as never;
+          dirty = false;
         }
         const { price, size } = t.trade!;
         if (!open) {
@@ -174,54 +161,37 @@ export const ingest = app.mutation({
             result.outOfOrder++;
             continue;
           }
-          const id = await ctx.db.insert(bars, { instrumentKey: key, interval: BAR_MS, start, open: price, high: price, low: price, close: price, volume: size, trades: 1, closed: false, source: "trades", observationIds: [obsId] });
+          const id = await ctx.db.insert(bars, { instrumentKey: key, interval: BAR_MS, start, open: price, high: price, low: price, close: price, volume: size, trades: 1, closed: false, source: "trades", provider: t.provider });
           open = (await ctx.db.get(bars, id))!;
         } else {
-          const observationIds = open.observationIds.includes(obsId) ? open.observationIds : [...open.observationIds, obsId].slice(-200);
-          const next = { high: Math.max(open.high, price), low: Math.min(open.low, price), close: price, volume: open.volume + size, trades: open.trades + 1, observationIds };
-          await ctx.db.patch(bars, open.id, next);
-          open = { ...open, ...next };
+          // Accumulate in memory; one write per bar per batch, not per trade.
+          open = { ...open, high: Math.max(open.high, price), low: Math.min(open.low, price), close: price, volume: open.volume + size, trades: open.trades + 1 };
+          dirty = true;
         }
       }
+      if (open && dirty) await ctx.db.patch(bars, open.id, { high: open.high, low: open.low, close: open.close, volume: open.volume, trades: open.trades });
     }
 
-    // 4. Quotes → latest quote → simulated venue fills.
+    // 4. Quotes overwrite each instrument's live quote (with the venue's raw message); resting simulated orders
+    //    are tried against it. Nothing is stored per quote: a fill or a decision captures the quote it used.
     for (const [key, e] of latestQuote) {
       const q = e.quote!;
-      const obsId = await ctx.db.insert(observations, {
-        kind: "quote",
-        provider: e.provider,
-        instrumentKey: key,
-        stream: e.stream,
-        ...(e.sequence !== undefined ? { sequence: e.sequence } : {}),
-        ...(e.providerEventId ? { providerEventId: e.providerEventId } : {}),
-        eventTime: e.eventTime,
-        receivedAt: e.receivedAt,
-        ingestedAt: now,
-        data: { ...q },
-        raw: e.raw,
-        latencyMs: e.receivedAt - e.eventTime,
-        gapBefore: e.gapBefore,
-        derived: false,
-        batch,
-      });
-      result.stored++;
       const [cur] = await ctx.db.find(quotes, { instrumentKey: key }, { limit: 1 });
       if (cur && cur.eventTime > e.eventTime) {
         result.outOfOrder++;
         continue; // never replace a newer quote with an older one
       }
-      const row = { instrumentKey: key, provider: e.provider, bid: q.bid, ask: q.ask, ...(q.bidSize !== undefined ? { bidSize: q.bidSize } : {}), ...(q.askSize !== undefined ? { askSize: q.askSize } : {}), ...(q.last !== undefined ? { last: q.last } : {}), eventTime: e.eventTime, receivedAt: e.receivedAt, ingestedAt: now, observationId: obsId };
+      const row = { instrumentKey: key, provider: e.provider, bid: q.bid, ask: q.ask, ...(q.bidSize !== undefined ? { bidSize: q.bidSize } : {}), ...(q.askSize !== undefined ? { askSize: q.askSize } : {}), ...(q.last !== undefined ? { last: q.last } : {}), stream: e.stream, ...(e.sequence !== undefined ? { sequence: e.sequence } : {}), eventTime: e.eventTime, receivedAt: e.receivedAt, ingestedAt: now, raw: e.raw };
       if (cur) await ctx.db.replace(quotes, cur.id, row);
       else await ctx.db.insert(quotes, row);
-      result.fills += await simulate(ctx, key, { time: e.eventTime, bid: q.bid, ask: q.ask, bidSize: q.bidSize, askSize: q.askSize, last: q.last }, obsId, now);
+      result.fills += await simulate(ctx, key, { time: e.eventTime, bid: q.bid, ask: q.ask, bidSize: q.bidSize, askSize: q.askSize, last: q.last }, now);
     }
 
     // 5. Bars whose time has passed close even without a later trade.
     for (const b of await ctx.db.find(bars, { closed: false })) {
       if (b.start + b.interval + CLOSE_GRACE_MS <= now && !closedBars.some((c) => c.id === b.id)) {
         await ctx.db.patch(bars, b.id, { closed: true });
-        closedBars.push({ id: b.id, instrumentKey: b.instrumentKey, interval: b.interval, start: b.start, observationIds: b.observationIds });
+        closedBars.push({ id: b.id, instrumentKey: b.instrumentKey, interval: b.interval, start: b.start });
       }
     }
     result.barsClosed = closedBars.length;
@@ -232,13 +202,18 @@ export const ingest = app.mutation({
     const touched = new Set((await ctx.db.find(positions, {})).map((p) => p.accountId));
     if (touched.size) await revalue(ctx, [...touched], now, closedBars.length > 0);
 
-    // 7. Provider liveness and usage.
+    // 7. Rolling data past its window: a bounded amount, about once a minute (when bars close).
+    if (closedBars.length) {
+      const p = await purgeExpired(ctx, now);
+      result.purged = p.liveBars + p.minuteValuations + p.hourlyValuations;
+    }
+
+    // 8. Provider liveness and usage.
     for (const name of new Set(accepted.map((e) => e.provider))) {
       const [p] = await ctx.db.find(providers, { name }, { limit: 1 });
       if (p) await ctx.db.patch(providers, p.id, { lastEventAt: now, updatedAt: now });
     }
-    await bump(ctx, "observations.received", events.length, now);
-    await bump(ctx, "observations.stored", result.stored, now);
+    await bump(ctx, "market.events", events.length, now);
     return result;
   },
 });
@@ -342,7 +317,7 @@ export const importBars = app.mutation({
         skipped++;
         continue;
       }
-      await ctx.db.insert(bars, { instrumentKey: a.instrumentKey, interval: a.interval, start: b.start, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume, trades: b.trades ?? 0, closed: true, source: "provider", observationIds: [], dataset: a.dataset });
+      await ctx.db.insert(bars, { instrumentKey: a.instrumentKey, interval: a.interval, start: b.start, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume, trades: b.trades ?? 0, closed: true, source: "provider", provider: a.provider, dataset: a.dataset });
       inserted++;
     }
     const starts = a.bars.map((b) => b.start);
@@ -396,11 +371,11 @@ export const listBars = app.query({
   },
 });
 
-export const listObservations = app.query({
+export const listEvidence = app.query({
   access: "trading.read",
   args: { instrumentKey: s.string(), limit: s.optional(s.integer({ minimum: 1, maximum: 200 })) },
   returns: s.array(s.doc(observations)),
-  capability: { name: "market.observations", description: "Persisted observations of an instrument, newest first, with the provider's raw payload and quality." },
+  capability: { name: "market.evidence", description: "Evidence snapshots of an instrument, newest first: the quotes that decisions, risk verdicts and fills acted on (or an agent captured), with the venue's raw message." },
   handler: async (ctx, { instrumentKey, limit }) => (await ctx.db.query(observations, { where: [{ field: "instrumentKey", eq: instrumentKey }], orderBy: [{ field: "eventTime", direction: "desc" }], limit: limit ?? 50 })).records,
 });
 
@@ -408,8 +383,21 @@ export const getObservation = app.query({
   access: "trading.read",
   args: { id: s.string() },
   returns: s.nullable(s.doc(observations)),
-  capability: { name: "market.observation", description: "One persisted observation by id (cited by decisions, fills and recommendations)." },
+  capability: { name: "market.observation", description: "One evidence snapshot by id (cited by decisions, proposals, fills and recommendations)." },
   handler: async (ctx, { id }) => (await ctx.db.get(observations, id)) ?? null,
+});
+
+export const capture = app.mutation({
+  access: "recommendations.write",
+  args: { instrumentKeys: s.array(s.string(), { minItems: 1, maxItems: 20 }) },
+  returns: s.array(s.object({ instrumentKey: s.string(), observationId: s.nullable(s.string()) })),
+  capability: { name: "market.capture", description: "Capture the current quotes of instruments as evidence snapshots, so a recommendation can cite exactly what it looked at. Quotes are otherwise streamed, not stored." },
+  handler: async (ctx, { instrumentKeys }) => {
+    const now = Date.now();
+    const out = [];
+    for (const k of instrumentKeys) out.push({ instrumentKey: k, observationId: (await captureQuote(ctx, k, "capture", now)) ?? null });
+    return out;
+  },
 });
 
 export const listStreams = app.query({

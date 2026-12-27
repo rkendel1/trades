@@ -8,7 +8,7 @@
  */
 import { fail, s } from "@feltdb/feltkit";
 import type { Intent } from "../shared/types.js";
-import { app, decisions, fills, observations, OPEN_STATUS, orders, positions, proposals, bars, trail } from "./app.js";
+import { app, decisions, fills, observations, OPEN_STATUS, orders, positions, proposals, trail } from "./app.js";
 import { judge, propose, setOrderStatus } from "./_pipeline.js";
 import { actorOf, ensureControls, isPerson, record, requireAccount } from "./_util.js";
 import { controls } from "./app.js";
@@ -192,7 +192,8 @@ export const explain = app.query({
   returns: s.object({
     proposal: s.doc(proposals),
     decision: s.nullable(s.doc(decisions)),
-    bars: s.array(s.doc(bars)),
+    /** The closed bars the decision acted on, as embedded in it: [start, open, high, low, close, volume]. */
+    inputs: s.record(s.array(s.array(s.number()))),
     observations: s.array(s.doc(observations)),
     order: s.nullable(s.doc(orders)),
     fills: s.array(s.doc(fills).extend({ observation: s.nullable(s.doc(observations)) })),
@@ -205,8 +206,7 @@ export const explain = app.query({
     const p = await ctx.db.get(proposals, proposalId);
     if (!p) fail("NOT_FOUND", "No such proposal.");
     const decision = p.decisionId ? await ctx.db.get(decisions, p.decisionId) : null;
-    const barDocs = decision ? (await Promise.all(decision.barIds.slice(-10).map((id) => ctx.db.get(bars, id)))).filter((b) => b !== null) : [];
-    const obsIds = [...new Set([...(decision?.observationIds.slice(-10) ?? []), ...(p.quoteObservationId ? [p.quoteObservationId] : [])])];
+    const obsIds = [...new Set([...(decision?.observationIds ?? []), ...(p.quoteObservationId ? [p.quoteObservationId] : [])])];
     const obs = (await Promise.all(obsIds.map((id) => ctx.db.get(observations, id)))).filter((o) => o !== null);
     const order = p.orderId ? await ctx.db.get(orders, p.orderId) : null;
     const fillDocs = order ? await ctx.db.find(fills, { orderId: order.id }, { orderBy: [{ field: "time", direction: "asc" }] }) : [];
@@ -222,7 +222,7 @@ export const explain = app.query({
       ...withObs.map((f) => `Fill ${f.side} ${f.qty} @ ${f.price} (${f.source}${f.observation ? `, against the ${f.observation.provider} quote at ${new Date(f.observation.eventTime).toISOString()}` : ""}).`),
       ...(position ? [`Position now ${position.qty} at an average ${position.avgPrice}; realized P&L ${position.realizedPnl.toFixed(2)}.`] : []),
     ];
-    return { proposal: p, decision: decision ?? null, bars: barDocs, observations: obs, order: order ?? null, fills: withObs, position: position ?? null, events, story };
+    return { proposal: p, decision: decision ?? null, inputs: decision?.inputs ?? {}, observations: obs, order: order ?? null, fills: withObs, position: position ?? null, events, story };
   },
 });
 

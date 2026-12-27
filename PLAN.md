@@ -61,6 +61,20 @@ Decisions, and why:
    `trading.live.authorize` must authorize one named account (approval-required, typed confirmation, expiry).
    Mode is stored state: a restart, a migration or a recommendation never changes it. Default: simulation.
 
+## 2a. Retention (revised after review: ticks stream, actions persist)
+
+| Tier | What | Stored |
+|---|---|---|
+| Stream | every quote and trade | never: they flow through `market.ingest` in memory |
+| Live state | latest quote per instrument (with its raw message), stream cursors, provider health, the open bar | one record each, overwritten |
+| Rolling | closed live 1-minute bars; equity points | bars 14 days; equity per minute 7 days, hourly 365 days (configurable) |
+| Evidence | decisions that acted (embedding their input bars), risk verdicts, orders, fills, positions, rules, limits, backtests, recommendations, evidence snapshots, the trail | kept |
+| Pinned | imported history datasets | kept with the dataset |
+
+Purge is incremental and bounded (500 records, about once a minute, inside ingest) because an AppBoundry artifact
+has no scheduler. `retention.status`, `retention.purge` and `retention.configure` expose it. FeltDB's journal is
+bounded at 100,000 operations. Evaluations that hold are counted on the assignment, not stored.
+
 ## 3. Scope of the first build (then generalize)
 
 Thin loop first: Coinbase BTC-USD stream → 1-minute bars → momentum strategy → risk evaluation → simulated paper
