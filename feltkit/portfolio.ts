@@ -152,7 +152,18 @@ export const equityCurve = app.query({
   args: { accountId: s.string(), limit: s.optional(s.integer({ minimum: 1, maximum: 5000 })) },
   returns: s.array(s.doc(valuations)),
   capability: { name: "accounts.equity", description: "An account's equity, cash and exposure over time (one point per closed minute while it trades)." },
-  handler: async (ctx, { accountId, limit }) => (await ctx.db.query(valuations, { where: [{ field: "accountId", eq: accountId }], orderBy: [{ field: "t", direction: "desc" }], limit: limit ?? 1440 })).records.reverse(),
+  handler: async (ctx, { accountId, limit }) => {
+    // A page holds at most 1,000 records: follow the cursor up to the limit asked for.
+    const want = limit ?? 1440;
+    const out: Array<Awaited<ReturnType<typeof ctx.db.query<typeof valuations>>>["records"][number]> = [];
+    let cursor: string | undefined;
+    do {
+      const page = await ctx.db.query(valuations, { where: [{ field: "accountId", eq: accountId }], orderBy: [{ field: "t", direction: "desc" }], limit: Math.min(1000, want - out.length), ...(cursor ? { cursor } : {}) });
+      out.push(...page.records);
+      cursor = page.nextCursor;
+    } while (cursor && out.length < want);
+    return out.reverse();
+  },
 });
 
 // ---- Risk policy --------------------------------------------------------------------------------------------

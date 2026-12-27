@@ -12,7 +12,7 @@
  *    `partialFills` off, an order waits until it can fill in full.
  */
 import type { Fill, OrderType, Side } from "./types.js";
-import { floorTo } from "./types.js";
+import { floorTo, roundTo } from "./types.js";
 
 export interface SimAssumptions {
   takerFeeBps: number;
@@ -67,7 +67,8 @@ export interface SimResult {
 }
 
 export function trySimFill(order: SimOrder, touch: Touch, a: SimAssumptions, sizeIncrement: number): SimResult {
-  const remaining = order.qty - order.filledQty;
+  // On the venue's size grid: qty − filled in floating point leaves residue (0.20869613000000004) and dust fills.
+  const remaining = roundTo(order.qty - order.filledQty, sizeIncrement);
   if (remaining <= 0) return { waiting: "already filled" };
   if (touch.time < order.acceptedAt + a.latencyMs) return { waiting: "within the latency assumption" };
   if (!(touch.bid > 0 && touch.ask > 0 && touch.ask >= touch.bid)) return { waiting: "no valid two-sided market" };
@@ -119,7 +120,7 @@ export function trySimFill(order: SimOrder, touch: Touch, a: SimAssumptions, siz
  * Liquidity: at most `maxParticipation` of the bar's volume.
  */
 export function trySimFillBar(order: SimOrder, bar: { start: number; open: number; high: number; low: number; volume: number }, a: SimAssumptions, sizeIncrement: number): SimResult {
-  const remaining = order.qty - order.filledQty;
+  const remaining = roundTo(order.qty - order.filledQty, sizeIncrement);
   if (remaining <= 0) return { waiting: "already filled" };
   if (bar.start < order.acceptedAt) return { waiting: "bar started before the order existed" };
   const buy = order.side === "buy";

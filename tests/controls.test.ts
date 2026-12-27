@@ -165,6 +165,21 @@ test("thin displayed liquidity fills an order in parts", async () => {
     assert.equal(story.fills.length, 2);
     assert.notEqual(story.fills[0].observationId, story.fills[1].observationId, "each fill cites its own quote");
     assert.equal(orderId, o.id);
+
+    // Many partial fills on an awkward size: every quantity stays on the venue's 1e-8 grid and they sum exactly.
+    const { orderId: odd } = await ada.mutation(api.orders.submit, { accountId, intent: buy(0.0101569), clientKey: "odd" });
+    for (let i = 0; i < 12; i++) {
+      await sleep(260);
+      await quoteNow(t, 50_000, 50_001 + i, 0.0041);
+    }
+    const parts = (await ada.query(api.orders.listFills, { accountId })).filter((f) => f.orderId === odd);
+    assert.ok(parts.length >= 5, `${parts.length} partial fills`);
+    for (const f of parts) assert.equal(Math.round(f.qty * 1e8) / 1e8, f.qty, `off-grid fill quantity ${f.qty}`);
+    const [oddOrder] = (await ada.query(api.orders.listOrders, { accountId })).filter((x) => x.id === odd);
+    assert.equal(oddOrder.status, "filled");
+    assert.equal(oddOrder.filledQty, 0.0101569);
+    const [pos] = await ada.query(api.portfolio.listPositions, { accountId });
+    assert.equal(pos.qty, 0.0301569, "the position is on the grid too");
   } finally {
     await t.close();
   }

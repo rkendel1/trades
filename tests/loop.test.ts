@@ -60,6 +60,9 @@ test("a live momentum decision becomes a risk-approved paper order, fills agains
       ["proposal.created", "risk.approved", "order.authorized", "order.filled", "position.changed"],
     );
 
+    // More points than one FeltDB page (1,000) can be asked for: the query follows the cursor.
+    await ada.query(api.portfolio.equityCurve, { accountId, limit: 5000 });
+
     // A restart is a new runtime on the same state: nothing lost, nothing doubled.
     await t.restart();
     const after = t.as("ada");

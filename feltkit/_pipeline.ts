@@ -13,7 +13,7 @@ import { intentKey as makeIntentKey, step } from "../shared/runtime.js";
 import { DEFAULT_ASSUMPTIONS, trySimFill, type Touch } from "../shared/simvenue.js";
 import { STRATEGIES } from "../shared/strategies.js";
 import type { Bar, Fill, Intent } from "../shared/types.js";
-import { mid } from "../shared/types.js";
+import { mid, roundTo } from "../shared/types.js";
 import { accounts, assignments, bars, decisions, fills, observations, OPEN_STATUS, orders, positions, proposals, quotes, revisions, valuations } from "./app.js";
 import { bump, ensureControls, getInstrument, limitsFor, readControls, record, toInstrument, utcDay } from "./_util.js";
 
@@ -199,8 +199,10 @@ const getOrder = (ctx: MutationCtx, id: string) => ctx.db.get(orders, id);
 export async function applyFill(ctx: MutationCtx, order: OrderDoc, fill: Fill, meta: { source: "simulated" | "venue"; fillKey: string; observationId?: string; raw?: string; now: number }): Promise<boolean> {
   const [dup] = await ctx.db.find(fills, { fillKey: meta.fillKey }, { limit: 1 });
   if (dup) return false;
-  const remaining = order.qty - order.filledQty;
-  const qty = Math.min(fill.qty, remaining);
+  // Quantities live on the venue's size grid; floating-point residue never becomes a position or a dust fill.
+  const inc = (await getInstrument(ctx, order.instrumentKey))?.sizeIncrement ?? 1e-12;
+  const remaining = roundTo(order.qty - order.filledQty, inc);
+  const qty = roundTo(Math.min(fill.qty, remaining), inc);
   if (qty <= EPS) return false;
   const f = { ...fill, qty };
   await ctx.db.insert(fills, {
@@ -219,7 +221,7 @@ export async function applyFill(ctx: MutationCtx, order: OrderDoc, fill: Fill, m
     ...(meta.raw ? { raw: meta.raw.slice(0, 4000) } : {}),
   });
 
-  const filledQty = order.filledQty + qty;
+  const filledQty = roundTo(order.filledQty + qty, inc);
   const avgFillPrice = (order.avgFillPrice * order.filledQty + f.price * qty) / filledQty;
   const done = filledQty >= order.qty - EPS;
   const status = done ? "filled" : order.status === "cancel_requested" ? "cancel_requested" : "partially_filled";
@@ -234,7 +236,10 @@ export async function applyFill(ctx: MutationCtx, order: OrderDoc, fill: Fill, m
 
   const [pos] = await ctx.db.find(positions, { accountId: order.accountId, instrumentKey: order.instrumentKey }, { limit: 1 });
   const before = pos ? { instrumentId: pos.instrumentKey, qty: pos.qty, avgPrice: pos.avgPrice, realizedPnl: pos.realizedPnl, fees: pos.fees } : emptyPosition(order.instrumentKey);
-  const { position, realized } = ledgerApply(before, f);
+  const applied = ledgerApply(before, f);
+  const position = { ...applied.position, qty: roundTo(applied.position.qty, inc) };
+  if (position.qty === 0) position.avgPrice = 0;
+  const realized = applied.realized;
   if (pos) await ctx.db.patch(positions, pos.id, { qty: position.qty, avgPrice: position.avgPrice, realizedPnl: position.realizedPnl, fees: position.fees, mark: pos.mark || f.price, updatedAt: meta.now });
   else await ctx.db.insert(positions, { accountId: order.accountId, instrumentKey: order.instrumentKey, venue: order.venue, qty: position.qty, avgPrice: position.avgPrice, realizedPnl: position.realizedPnl, fees: position.fees, mark: f.price, markTime: f.time, updatedAt: meta.now });
 
