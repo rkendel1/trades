@@ -25,3 +25,31 @@ what happened, the evidence, what this app did instead, and what would remove th
 | 17 | Friction | AppBoundry | `appboundry run` documents `--feltdb local` as the default, but with `FELTDB_URL`/`FELTDB_MODE` in the environment (set for an unrelated Managed FeltDB) it chose managed and stopped asking for `FELTDB_TOKEN`. Starting an artifact could have pointed it at someone else's data. | `--feltdb local` and the variables unset for that process. | Never infer the backend from ambient variables, or say so loudly at start. |
 | 18 | Friction | Deploy | On a headless Linux machine (a cloud container), `feltkit deploy --target appboundry` refuses to sign in: no OS credential store, and FeltKit (rightly) never writes tokens to files. Non-interactive runs also do not start the device sign-in; `feltkit login` must run first in the same keyring session. | Installed `libsecret-tools` + `gnome-keyring`, ran `feltkit login && feltkit deploy` inside one `dbus-run-session`. | A documented headless recipe, or an in-memory credential for one process that performs both steps. |
 | 19 | Friction | Data API | `ctx.db.query` refuses a `limit` above 1,000 (it does not clamp). A capability that accepted a larger limit failed for every caller until it followed `nextCursor`. | Paged loop in `accounts.equity` with a regression test. | A `ctx.db.collect(query, { max })` helper that pages for you. |
+
+## What became of each entry (FeltKit branch `claude/friction-fixes-1798353637`, rkendel1/feltkit)
+
+Checked against FeltKit's source before changing anything. Four entries were wrong: the capability existed and was
+hard to find. Details: `docs/FRICTION-TRADING-ENGINE.md` in rkendel1/feltkit.
+
+| # | Outcome |
+|---|---|
+| 1 | Unchanged: one app working on Node 24 is not evidence enough to lower the floor (26). |
+| 2 | Fixed: `create --help` says to start from `tasks` for AppBoundry. |
+| 3 | **Wrong**: the in-browser model is intentional (Studio's optional browser inference loads it; docs/BROWSER-INFERENCE.md). Removing it here only removed that Studio option. |
+| 4 | Design proposal (multi-part credentials). |
+| 5 | Design proposal (supervised stream source). |
+| 6 | Design proposal (collection retention). |
+| 7 | AppBoundry runtime (timer interface). |
+| 8 | `@appport/schema`. |
+| 9 | **Wrong**: `sha256Hex` is exported from `@feltdb/feltkit` and `Temporal` has IANA time zones in the artifact. Now named in the build skill. `shared/hash.ts` and `shared/sessions.ts` here could use them. |
+| 10, 14 | Fixed: `ctx.now()`, driven by `createTestApp({ clock })`. |
+| 11 | AppBoundry runtime (service principals). |
+| 12 | Fixed: `find(c, { status: { in: [...] } })`, on FeltKit and in artifacts. |
+| 13 | Fixed: `trail.feed(ctx, { limit, subject, type })`. |
+| 15 | Design proposal (FeltDB). |
+| 16 | Fixed: GUARANTEES.md corrected. |
+| 17 | AppBoundry runtime (backend chosen from ambient variables). |
+| 18 | Fixed: `feltkit login` checks the store before asking for a code; headless recipe in the error and APPBOUNDRY.md. |
+| 19 | **Mostly wrong**: `find(c, filter, { orderBy, limit })` already pages up to 10,000. `query()`'s refusal now says so. |
+
+These are unreleased (after 0.6.14). This app stays on the published 0.6.14 until they ship.
