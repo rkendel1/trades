@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "portal": "https://appboundry.com",
+  "organization": {
+    "id": "platform",
+    "slug": "platform"
+  },
+  "application": {
+    "id": "trading-engine",
+    "principalId": "app:trading-engine",
+    "incarnation": 1
+  }
+}
